@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -68,6 +70,9 @@ func TestArgs(t *testing.T) {
 		t.Fatal(a)
 	}
 	if a := strings.Join(keepArgs(), " "); a != "-d berth -u root --exec sleep infinity" {
+		t.Fatal(a)
+	}
+	if a := strings.Join(portRelayArgs(1433), " "); a != "-d berth -u root --exec socat STDIO TCP:127.0.0.2:1433" {
 		t.Fatal(a)
 	}
 }
@@ -215,6 +220,52 @@ func TestSetupScript(t *testing.T) {
 	// The certificates are a quoted heredoc: nothing in them is expanded by bash.
 	if !strings.Contains(s, "<<'BERTH_CERTS'") {
 		t.Fatal("unquoted heredoc")
+	}
+	// Containers publish on PortIP, but only when the user has no daemon.json of their own.
+	if !strings.Contains(s, `echo '{"ip": "127.0.0.2"}' > /etc/docker/daemon.json`) || !strings.Contains(s, `if [ ! -s /etc/docker/daemon.json ]`) {
+		t.Fatal("no daemon.json")
+	}
+}
+
+func TestPublishedPorts(t *testing.T) {
+	list := `[
+		{"Names":["/db"],"Ports":[
+			{"IP":"127.0.0.2","PrivatePort":1433,"PublicPort":1433,"Type":"tcp"}]},
+		{"Names":["/web"],"Ports":[
+			{"IP":"127.0.0.2","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},
+			{"IP":"127.0.0.2","PrivatePort":53,"PublicPort":5353,"Type":"udp"},
+			{"PrivatePort":443,"Type":"tcp"}]},
+		{"Names":["/old"],"Ports":[
+			{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8081,"Type":"tcp"},
+			{"IP":"::","PrivatePort":80,"PublicPort":8081,"Type":"tcp"}]},
+		{"Names":["/again"],"Ports":[
+			{"IP":"127.0.0.2","PrivatePort":1433,"PublicPort":1433,"Type":"tcp"}]},
+		{"Names":["/none"],"Ports":[]}
+	]`
+	ports, err := PublishedPorts([]byte(list))
+	// Only TCP on PortIP: UDP, unpublished and WSL-forwarded (0.0.0.0, ::) ports are left out.
+	if err != nil || !slices.Equal(ports, []int{1433, 8080}) {
+		t.Fatal(ports, err)
+	}
+	if ports, err := PublishedPorts([]byte("[]")); err != nil || ports == nil || len(ports) != 0 {
+		t.Fatal(ports, err)
+	}
+	if _, err := PublishedPorts([]byte("<html>")); err == nil {
+		t.Fatal("no error")
+	}
+}
+
+func TestEventsPath(t *testing.T) {
+	u, err := url.Parse(EventsPath)
+	if err != nil || u.Path != "/events" {
+		t.Fatal(EventsPath, err)
+	}
+	var f map[string][]string
+	if err := json.Unmarshal([]byte(u.Query().Get("filters")), &f); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f["type"], []string{"container"}) || !slices.Equal(f["event"], []string{"start", "die"}) {
+		t.Fatal(f)
 	}
 }
 

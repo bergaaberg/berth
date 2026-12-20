@@ -57,12 +57,19 @@ That:
 
 ## Good to know
 
-- **Ports** published by containers are on `localhost` (WSL 2 forwards them), but with WSL's default
-  NAT networking only on loopback. So SQL Server's `Server=.` (and `(local)`), which SqlClient sends
-  to the machine's own addresses, times out; `127.0.0.1` works. `networkingMode=mirrored` (with
-  `hostAddressLoopback=true` under `[experimental]`) in `%USERPROFILE%\.wslconfig` fixes `.`, but
-  then Windows' IPv6 `::1` doesn't reach the distro: clients that try `localhost` over IPv6 first
-  without racing IPv4 (.NET's HttpClient, PowerShell) stall. Use `127.0.0.1` there.
+- **Ports** published by containers are on `127.0.0.1`, `::1` and `localhost`, with WSL's NAT and
+  mirrored networking alike. Containers publish on `127.0.0.2`, an address only the distro has, and
+  berth listens on Windows' loopback for each of those ports and relays the connections there (see
+  below). So `Server=[::1],1433` and .NET or PowerShell trying `localhost` over IPv6 first work too.
+  Each new connection costs about 0.13 s to start its relay; pooled ones (SQL, HTTP keep-alive) pay
+  once. `Server=.` (and `(local)`), which SqlClient sends to the machine's own addresses, doesn't
+  reach them: use `localhost`. The ports are only on this machine, never on the network.
+  `berth status` lists them.
+- **Containers from before this**, or published on an address of their own (`-p 0.0.0.0:80:80`),
+  are WSL's to forward as before: with NAT only `127.0.0.1` works; with `networkingMode=mirrored`
+  `.` works but `::1` never does (and mirrored WSL holds that port on Windows, so nothing else can
+  have it). Recreate them, after `berth setup`, to get berth's relay.
+- **Your own `/etc/docker/daemon.json`** is left alone: add `"ip": "127.0.0.2"` to it yourself.
 - **Bind mounts** from Windows paths work (`-v C:\src\app:/app` reaches `/mnt/c/...`) but are slow.
   For heavy I/O, keep the project inside the distro: `wsl -d berth`.
 - **Memory and CPU** are WSL's, set in `%USERPROFILE%\.wslconfig`. That file is global to WSL: it
@@ -75,7 +82,10 @@ That:
 `berth serve` (started at login as `berthw.exe serve`, with no window) checks every two seconds what
 it should serve: nothing when stopped; its own pipe when on; `docker_engine` too when it's free and
 Docker Desktop isn't running. Each connection is relayed into the distro by `wsl.exe` running `socat`
-against `/var/run/docker.sock`. The plain logic (what to serve, file formats, command lines) is in
+against `/var/run/docker.sock`. While it serves its own pipe it also follows the engine's events
+(one stream, nothing polls): whenever a container starts or stops it reads which ports are
+published on `127.0.0.2` and listens on `127.0.0.1` and `::1` for exactly those, relaying each
+connection with `wsl.exe` running `socat` against `127.0.0.2:<port>`. The plain logic (what to serve, file formats, command lines) is in
 `logic.go` and tested on any OS; the Windows calls are in `win.go`.
 
 ## Build
