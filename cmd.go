@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -632,10 +633,13 @@ func currentContextIsBerth() bool {
 func getStatus() Status {
 	st := Status{Distro: distroState(Distro), On: !exists(offFile()), Serving: Serving(), DesktopRunning: DesktopRunning(), AtLogin: atLogin(), Context: currentContextIsBerth()}
 	if s, ok := readState(); ok && st.Serving {
-		st.Pipes = s.Pipes
+		st.Pipes, st.Ports = s.Pipes, s.Ports
 	}
 	if st.Pipes == nil {
 		st.Pipes = []string{}
+	}
+	if st.Ports == nil {
+		st.Ports = []int{}
 	}
 	if slices.Contains(st.Pipes, PipePath(DefaultPipe)) {
 		st.DefaultHeldBy = "berth"
@@ -678,11 +682,20 @@ func status(o opts) error {
 	if pipes == "" {
 		pipes = "none"
 	}
+	ports := "none"
+	if len(st.Ports) > 0 {
+		var ps []string
+		for _, p := range st.Ports {
+			ps = append(ps, strconv.Itoa(p))
+		}
+		ports = strings.Join(ps, ", ") + " (on 127.0.0.1 and ::1)"
+	}
 	def := map[string]string{"berth": "berth", "other": "another engine", "": "nobody"}[st.DefaultHeldBy]
 	row := func(k, v string) { fmt.Printf("%-14s %s\n", k, v) }
 	row("distro", Distro+" "+distro)
 	row("engine", engine)
 	row("pipes", pipes)
+	row("ports", ports)
 	row(DefaultPipe, def)
 	row("docker desktop", yes(st.DesktopRunning, "running", "not running"))
 	row("at login", yes(st.AtLogin, "yes", "no (`berth install`)"))

@@ -7,7 +7,8 @@ package main
 // on, docker_engine too when that's free, and one process attached to the distro so WSL keeps it
 // (and its containers) running. Stopped (`berth stop`, the off file) it serves nothing and lets
 // the distro go. Each connection is relayed into the distro: wsl.exe running socat against
-// /var/run/docker.sock.
+// /var/run/docker.sock. While its own pipe is served it also relays the ports containers publish
+// (ports.go).
 
 import (
 	"encoding/json"
@@ -31,6 +32,9 @@ func serve() error {
 	var keep *exec.Cmd
 	var keepEnded chan struct{}
 	var last State
+	relays := newPortRelays()
+	var watchStop chan struct{}
+	portUpdates := make(chan []int, 1)
 	haveDistro, checked := false, time.Time{}
 	since := time.Now().Format(time.RFC3339)
 
@@ -75,6 +79,27 @@ func serve() error {
 			shut(&def)
 		}
 
+		// Published ports: watched while our own pipe is served, all let go otherwise.
+		if own != nil && watchStop == nil {
+			watchStop = make(chan struct{})
+			go watchPorts(watchStop, portUpdates)
+		} else if own == nil && watchStop != nil {
+			close(watchStop)
+			watchStop = nil
+			select {
+			case <-portUpdates:
+			default:
+			}
+			relays.set(nil)
+		}
+		if watchStop != nil {
+			select {
+			case ports := <-portUpdates:
+				relays.set(ports)
+			default:
+			}
+		}
+
 		// The process that keeps the distro up.
 		if keep != nil {
 			select {
@@ -98,13 +123,13 @@ func serve() error {
 			keep = nil
 		}
 
-		now := State{PID: os.Getpid(), On: on, Since: since}
+		now := State{PID: os.Getpid(), On: on, Ports: relays.ports(), Since: since}
 		for _, l := range []*Listener{own, def} {
 			if l != nil {
 				now.Pipes = append(now.Pipes, PipePath(l.name))
 			}
 		}
-		if now.On != last.On || !slices.Equal(now.Pipes, last.Pipes) {
+		if now.On != last.On || !slices.Equal(now.Pipes, last.Pipes) || !slices.Equal(now.Ports, last.Ports) {
 			last = now
 			if b, err := json.Marshal(now); err == nil {
 				_ = os.WriteFile(stateFile(), b, 0o644)

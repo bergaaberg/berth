@@ -9,10 +9,10 @@ package main
 import (
 	"bufio"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -49,6 +49,7 @@ const (
 	errorIOPending          = 997
 	errorFileNotFound       = 2
 	errorAlreadyExists      = 183
+	errorPipeNotConnected   = 233
 	sddlRevision1           = 1
 	synchronize             = 0x00100000
 
@@ -298,39 +299,71 @@ func SettingChanged() {
 	procSendMessageTimeoutW.Call(hwndBroadcast, wmSettingChange, 0, uintptr(unsafe.Pointer(env)), smtoAbortIfHung, 2000, uintptr(unsafe.Pointer(&res)))
 }
 
-// EngineVersion asks the engine on a pipe for its version (GET /version), or says why not.
-func EngineVersion(pipe string, within time.Duration) (string, error) {
+// pipeEnd reads a pipe to its end: once the server lets go of the client (DisconnectNamedPipe,
+// after flushing), a read says ERROR_PIPE_NOT_CONNECTED rather than EOF.
+type pipeEnd struct{ f *os.File }
+
+func (p pipeEnd) Read(b []byte) (int, error) {
+	n, err := p.f.Read(b)
+	if errors.Is(err, syscall.Errno(errorPipeNotConnected)) {
+		err = io.EOF
+	}
+	return n, err
+}
+
+// engineGet sends GET path to the engine on a pipe and returns its answer once the headers are in,
+// or says why not. within bounds the wait for the pipe and the headers; the body (a stream, for
+// /events) has no limit. Closing the returned file ends it.
+func engineGet(pipe, path string, within time.Duration) (*http.Response, *os.File, error) {
 	p, _ := syscall.UTF16PtrFromString(PipePath(pipe))
 	r, _, _ := procWaitNamedPipeW.Call(uintptr(unsafe.Pointer(p)), uintptr(within/time.Millisecond))
 	if r == 0 {
-		return "", errors.New("nothing serves " + PipePath(pipe))
+		return nil, nil, errors.New("nothing serves " + PipePath(pipe))
 	}
 	f, err := os.OpenFile(PipePath(pipe), os.O_RDWR, 0)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
-	defer f.Close()
-	done := make(chan struct{})
-	defer close(done)
+	headers := make(chan struct{})
 	go func() {
 		select {
-		case <-done:
+		case <-headers:
 		case <-time.After(within):
 			_ = f.Close()
 		}
 	}()
-	if _, err := f.WriteString("GET /version HTTP/1.0\r\nHost: docker\r\n\r\n"); err != nil {
+	defer close(headers)
+	if _, err := f.WriteString("GET " + path + " HTTP/1.0\r\nHost: docker\r\n\r\n"); err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	res, err := http.ReadResponse(bufio.NewReader(pipeEnd{f}), nil)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, errors.New("the engine didn't answer")
+	}
+	if res.StatusCode != 200 {
+		_ = f.Close()
+		return nil, nil, errors.New("the engine answered " + res.Status)
+	}
+	return res, f, nil
+}
+
+// engineRead: GET path, the whole body.
+func engineRead(pipe, path string, within time.Duration) ([]byte, error) {
+	res, f, err := engineGet(pipe, path, within)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(res.Body)
+}
+
+// EngineVersion asks the engine on a pipe for its version (GET /version), or says why not.
+func EngineVersion(pipe string, within time.Duration) (string, error) {
+	b, err := engineRead(pipe, "/version", within)
+	if err != nil {
 		return "", err
 	}
-	res, err := http.ReadResponse(bufio.NewReader(f), nil)
-	if err != nil {
-		return "", errors.New("the engine didn't answer")
-	}
-	defer res.Body.Close()
-	var buf strings.Builder
-	_, _ = bufio.NewReader(res.Body).WriteTo(&buf)
-	if res.StatusCode != 200 {
-		return "", errors.New("the engine answered " + res.Status)
-	}
-	return jsonString(buf.String(), "Version"), nil
+	return jsonString(string(b), "Version"), nil
 }

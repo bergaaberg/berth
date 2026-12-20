@@ -72,6 +72,50 @@ func relayArgs() []string {
 	return []string{"-d", Distro, "-u", "root", "--exec", "socat", "STDIO", "UNIX-CONNECT:/var/run/docker.sock"}
 }
 
+// PortIP: where containers publish their ports in the distro (dockerd's "ip"). An address only
+// the distro has: with WSL's mirrored networking, a port the distro listens on anywhere Windows
+// shares is held on Windows too, for IPv4 and IPv6 alike, yet Windows' ::1 never reaches the
+// distro. On 127.0.0.2 Windows' loopback stays free, and berth relays 127.0.0.1 and ::1 there.
+const PortIP = "127.0.0.2"
+
+// PortAddrs: where berth listens on Windows for each published port.
+var PortAddrs = []string{"127.0.0.1", "::1"}
+
+// portRelayArgs: what wsl.exe runs for one connection to a published port.
+func portRelayArgs(port int) []string {
+	return []string{"-d", Distro, "-u", "root", "--exec", "socat", "STDIO", "TCP:" + PortIP + ":" + strconv.Itoa(port)}
+}
+
+// PublishedPorts reads the engine's GET /containers/json: the TCP ports running containers
+// publish on PortIP, sorted. Ports published elsewhere (`-p 0.0.0.0:80:80`) are WSL's to forward.
+func PublishedPorts(containers []byte) ([]int, error) {
+	var list []struct {
+		Ports []struct {
+			IP         string
+			PublicPort int
+			Type       string
+		}
+	}
+	if err := json.Unmarshal(containers, &list); err != nil {
+		return nil, fmt.Errorf("the engine's container list isn't JSON: %w", err)
+	}
+	seen := map[int]bool{}
+	ports := []int{}
+	for _, c := range list {
+		for _, p := range c.Ports {
+			if p.IP == PortIP && p.Type == "tcp" && p.PublicPort > 0 && !seen[p.PublicPort] {
+				seen[p.PublicPort] = true
+				ports = append(ports, p.PublicPort)
+			}
+		}
+	}
+	sort.Ints(ports)
+	return ports, nil
+}
+
+// EventsPath: the engine's events, only containers starting and stopping (when the ports change).
+const EventsPath = `/events?filters=%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B%22start%22%2C%22die%22%5D%7D`
+
 // keepArgs: the process that keeps the distro (and so the engine) running. WSL stops a distro a
 // few seconds after the last Windows process attached to it ends, and its containers go with it.
 func keepArgs() []string {
@@ -284,8 +328,8 @@ func PEM(der []byte) string {
 // SetupScript: what runs in the distro as root (bash -euo pipefail, on stdin). It installs Docker
 // Engine from Ubuntu's archive (plain http, so it works before any certificate is in), trusts what
 // Windows trusts (certs: PEM text; behind a TLS-inspecting proxy Linux needs that proxy's root),
-// has systemd start dockerd with the distro, and registers QEMU so images built for another CPU
-// run emulated, as on Docker Desktop.
+// has systemd start dockerd with the distro, publishing ports on PortIP, and registers QEMU so
+// images built for another CPU run emulated, as on Docker Desktop.
 func SetupScript(certs string) string {
 	s := `export DEBIAN_FRONTEND=noninteractive
 if ! command -v dockerd >/dev/null || ! command -v socat >/dev/null || ! command -v update-ca-certificates >/dev/null || ! docker compose version >/dev/null 2>&1 || ! command -v qemu-aarch64-static >/dev/null; then
@@ -309,6 +353,14 @@ default=root
 [interop]
 appendWindowsPath=false
 EOF
+# Containers publish on ` + PortIP + `, and berth relays Windows' 127.0.0.1 and ::1 there. A
+# daemon.json of the user's own is left alone.
+mkdir -p /etc/docker
+if [ ! -s /etc/docker/daemon.json ]; then
+  echo '{"ip": "` + PortIP + `"}' > /etc/docker/daemon.json
+elif ! grep -q '"ip"' /etc/docker/daemon.json; then
+  echo 'berth: /etc/docker/daemon.json is your own: add "ip": "` + PortIP + `" to it for berth to relay published ports' >&2
+fi
 systemctl enable docker.service docker.socket >/dev/null 2>&1 || true
 # Registers qemu-user-static's binfmt entries now; on a fresh distro systemd isn't running yet and
 # does it at the next start. WSL's own drop-in registers WSLInterop again afterwards.
@@ -357,6 +409,7 @@ type State struct {
 	PID   int      `json:"pid"`
 	On    bool     `json:"on"`
 	Pipes []string `json:"pipes"`
+	Ports []int    `json:"ports"` // the published ports it relays
 	Since string   `json:"since"`
 }
 
@@ -366,6 +419,7 @@ type Status struct {
 	On             bool     `json:"on"`             // not stopped with `berth stop`
 	Serving        bool     `json:"serving"`        // the background process runs
 	Pipes          []string `json:"pipes"`          // the pipes it serves now
+	Ports          []int    `json:"ports"`          // the published ports it relays now
 	Engine         string   `json:"engine"`         // Docker Engine's version, when it answers
 	DesktopRunning bool     `json:"desktopRunning"` // Docker Desktop is running
 	DefaultHeldBy  string   `json:"defaultHeldBy"`  // docker_engine: "berth", "other" or ""
