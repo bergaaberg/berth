@@ -98,6 +98,7 @@ func serve() error {
 				relays.set(ports)
 			default:
 			}
+			relays.reap()
 		}
 
 		// The process that keeps the distro up.
@@ -123,13 +124,14 @@ func serve() error {
 			keep = nil
 		}
 
-		now := State{PID: os.Getpid(), On: on, Ports: relays.ports(), Since: since}
+		now := State{PID: os.Getpid(), On: on, Ports: relays.ports(), WSLPorts: relays.wslPorts(), Since: since}
 		for _, l := range []*Listener{own, def} {
 			if l != nil {
 				now.Pipes = append(now.Pipes, PipePath(l.name))
 			}
 		}
-		if now.On != last.On || !slices.Equal(now.Pipes, last.Pipes) || !slices.Equal(now.Ports, last.Ports) {
+		if now.On != last.On || !slices.Equal(now.Pipes, last.Pipes) || !slices.Equal(now.Ports, last.Ports) ||
+			!slices.Equal(now.WSLPorts, last.WSLPorts) {
 			last = now
 			if b, err := json.Marshal(now); err == nil {
 				_ = os.WriteFile(stateFile(), b, 0o644)

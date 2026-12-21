@@ -75,6 +75,31 @@ func TestArgs(t *testing.T) {
 	if a := strings.Join(portRelayArgs(1433), " "); a != "-d berth -u root --exec socat STDIO TCP:127.0.0.2:1433" {
 		t.Fatal(a)
 	}
+	// A port Windows keeps for WSL: listened on in the distro's 127.0.0.1, relayed to PortIP, and
+	// stopped when berth closes its input.
+	a := wslListenArgs(44650)
+	if strings.Join(a[:7], " ") != "-d berth -u root --exec sh -c" || strings.Join(a[8:], " ") != "berth-port 44650" {
+		t.Fatal(a)
+	}
+	if s := a[7]; !strings.Contains(s, "TCP-LISTEN:$1,bind=127.0.0.1,fork,reuseaddr TCP:127.0.0.2:$1") ||
+		!strings.Contains(s, "(cat >/dev/null <&3; kill $s 2>/dev/null) &") || !strings.HasPrefix(s, "exec 3<&0; ") || strings.ContainsAny(s, "\r\n") {
+		t.Fatal(s)
+	}
+}
+
+func TestPortsText(t *testing.T) {
+	for _, c := range []struct {
+		ports, wsl []int
+		want       string
+	}{
+		{nil, nil, "none"},
+		{[]int{1433}, nil, "1433 (on 127.0.0.1 and ::1)"},
+		{[]int{1433, 44650, 44651}, []int{44650, 44651}, "1433 (on 127.0.0.1 and ::1); 44650, 44651 (on 127.0.0.1 only: Windows keeps them for WSL)"},
+	} {
+		if got := PortsText(c.ports, c.wsl); got != c.want {
+			t.Errorf("PortsText(%v, %v) = %q", c.ports, c.wsl, got)
+		}
+	}
 }
 
 func TestRunCommand(t *testing.T) {

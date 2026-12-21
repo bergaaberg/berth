@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -633,13 +632,16 @@ func currentContextIsBerth() bool {
 func getStatus() Status {
 	st := Status{Distro: distroState(Distro), On: !exists(offFile()), Serving: Serving(), DesktopRunning: DesktopRunning(), AtLogin: atLogin(), Context: currentContextIsBerth()}
 	if s, ok := readState(); ok && st.Serving {
-		st.Pipes, st.Ports = s.Pipes, s.Ports
+		st.Pipes, st.Ports, st.WSLPorts = s.Pipes, s.Ports, s.WSLPorts
 	}
 	if st.Pipes == nil {
 		st.Pipes = []string{}
 	}
 	if st.Ports == nil {
 		st.Ports = []int{}
+	}
+	if st.WSLPorts == nil {
+		st.WSLPorts = []int{}
 	}
 	if slices.Contains(st.Pipes, PipePath(DefaultPipe)) {
 		st.DefaultHeldBy = "berth"
@@ -682,14 +684,7 @@ func status(o opts) error {
 	if pipes == "" {
 		pipes = "none"
 	}
-	ports := "none"
-	if len(st.Ports) > 0 {
-		var ps []string
-		for _, p := range st.Ports {
-			ps = append(ps, strconv.Itoa(p))
-		}
-		ports = strings.Join(ps, ", ") + " (on 127.0.0.1 and ::1)"
-	}
+	ports := PortsText(st.Ports, st.WSLPorts)
 	def := map[string]string{"berth": "berth", "other": "another engine", "": "nobody"}[st.DefaultHeldBy]
 	row := func(k, v string) { fmt.Printf("%-14s %s\n", k, v) }
 	row("distro", Distro+" "+distro)
