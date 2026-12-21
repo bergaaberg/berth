@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -85,6 +86,22 @@ var PortAddrs = []string{"127.0.0.1", "::1"}
 func portRelayArgs(port int) []string {
 	return []string{"-d", Distro, "-u", "root", "--exec", "socat", "STDIO", "TCP:" + PortIP + ":" + strconv.Itoa(port)}
 }
+
+// wslListenArgs: what wsl.exe runs for a published port berth can't listen on itself on Windows'
+// 127.0.0.1. With mirrored networking WSL sets the distro's ephemeral port range (net.ipv4.
+// ip_local_port_range) to one it reserves on Windows, and dockerd picks each random host port
+// (`-p 0:1433`, as Testcontainers publishes) from that range, so Windows refuses berth those ports
+// on 127.0.0.1 and ::1 alike. The distro may use them, and Windows' 127.0.0.1 reaches a listener on
+// the distro's 127.0.0.1, so socat listens there and relays each connection to PortIP. ::1 doesn't
+// reach the distro, so those ports are on 127.0.0.1 only. It runs until its input closes (berth
+// lets the port go, or ends) or socat can't listen. (sh gives a background job /dev/null for
+// input, even before its own redirections: hence exec 3<&0 first.)
+func wslListenArgs(port int) []string {
+	return []string{"-d", Distro, "-u", "root", "--exec", "sh", "-c", wslListenScript, "berth-port", strconv.Itoa(port)}
+}
+
+const wslListenScript = `exec 3<&0; socat TCP-LISTEN:$1,bind=127.0.0.1,fork,reuseaddr TCP:` + PortIP + `:$1 & s=$!; ` +
+	`(cat >/dev/null <&3; kill $s 2>/dev/null) & c=$!; wait $s; r=$?; kill $c 2>/dev/null; exit $r`
 
 // PublishedPorts reads the engine's GET /containers/json: the TCP ports running containers
 // publish on PortIP, sorted. Ports published elsewhere (`-p 0.0.0.0:80:80`) are WSL's to forward.
@@ -406,11 +423,12 @@ func LxssDistros(out string) map[string]string {
 
 // State: what the serving process tells `berth status` and Dovre (state.json beside it).
 type State struct {
-	PID   int      `json:"pid"`
-	On    bool     `json:"on"`
-	Pipes []string `json:"pipes"`
-	Ports []int    `json:"ports"` // the published ports it relays
-	Since string   `json:"since"`
+	PID      int      `json:"pid"`
+	On       bool     `json:"on"`
+	Pipes    []string `json:"pipes"`
+	Ports    []int    `json:"ports"`    // the published ports it relays
+	WSLPorts []int    `json:"wslPorts"` // those of them relayed through WSL, on 127.0.0.1 only
+	Since    string   `json:"since"`
 }
 
 // Status: `berth status --json`, read by Dovre's Docker page.
@@ -420,11 +438,35 @@ type Status struct {
 	Serving        bool     `json:"serving"`        // the background process runs
 	Pipes          []string `json:"pipes"`          // the pipes it serves now
 	Ports          []int    `json:"ports"`          // the published ports it relays now
+	WSLPorts       []int    `json:"wslPorts"`       // those of them on 127.0.0.1 only (wslListenArgs)
 	Engine         string   `json:"engine"`         // Docker Engine's version, when it answers
 	DesktopRunning bool     `json:"desktopRunning"` // Docker Desktop is running
 	DefaultHeldBy  string   `json:"defaultHeldBy"`  // docker_engine: "berth", "other" or ""
 	AtLogin        bool     `json:"atLogin"`
 	Context        bool     `json:"context"` // the docker CLI's current context is berth
+}
+
+// PortsText: the ports line of `berth status`.
+func PortsText(ports, wslPorts []int) string {
+	var both, v4 []string
+	for _, p := range ports {
+		if slices.Contains(wslPorts, p) {
+			v4 = append(v4, strconv.Itoa(p))
+		} else {
+			both = append(both, strconv.Itoa(p))
+		}
+	}
+	var parts []string
+	if len(both) > 0 {
+		parts = append(parts, strings.Join(both, ", ")+" (on 127.0.0.1 and ::1)")
+	}
+	if len(v4) > 0 {
+		parts = append(parts, strings.Join(v4, ", ")+" (on 127.0.0.1 only: Windows keeps them for WSL)")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "; ")
 }
 
 // jsonString: one string field of a JSON object, or "".

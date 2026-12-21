@@ -65,6 +65,13 @@ That:
   once. `Server=.` (and `(local)`), which SqlClient sends to the machine's own addresses, doesn't
   reach them: use `localhost`. The ports are only on this machine, never on the network.
   `berth status` lists them.
+- **Random ports with mirrored networking** (`-p 0:80`, or `-p 80`: what Testcontainers does) are on
+  `127.0.0.1` only. WSL reserves the distro's ephemeral port range on Windows (44620–48715, say:
+  `cat /proc/sys/net/ipv4/ip_local_port_range` in the distro), and Docker picks random host ports
+  from that range, so Windows won't let berth listen there. berth listens in the distro's
+  `127.0.0.1` instead, which Windows' `127.0.0.1` reaches; `::1` doesn't, and a client that tries
+  `localhost` over IPv6 first waits for that to time out. Testcontainers uses `127.0.0.1`. Fixed
+  ports (`-p 1433:1433`) are outside that range and get both.
 - **Containers from before this**, or published on an address of their own (`-p 0.0.0.0:80:80`),
   are WSL's to forward as before: with NAT only `127.0.0.1` works; with `networkingMode=mirrored`
   `.` works but `::1` never does (and mirrored WSL holds that port on Windows, so nothing else can
@@ -85,7 +92,9 @@ Docker Desktop isn't running. Each connection is relayed into the distro by `wsl
 against `/var/run/docker.sock`. While it serves its own pipe it also follows the engine's events
 (one stream, nothing polls): whenever a container starts or stops it reads which ports are
 published on `127.0.0.2` and listens on `127.0.0.1` and `::1` for exactly those, relaying each
-connection with `wsl.exe` running `socat` against `127.0.0.2:<port>`. The plain logic (what to serve, file formats, command lines) is in
+connection with `wsl.exe` running `socat` against `127.0.0.2:<port>`. A port Windows won't give it
+on `127.0.0.1` (one WSL reserved) gets one `wsl.exe` running `socat` that listens on the distro's
+`127.0.0.1` and ends when berth closes its input. The plain logic (what to serve, file formats, command lines) is in
 `logic.go` and tested on any OS; the Windows calls are in `win.go`.
 
 ## Build
